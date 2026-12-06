@@ -36,19 +36,29 @@ enum BelugaIdleClip: String, CaseIterable, Identifiable, Sendable {
         return Bundle.module.url(forResource: rawValue, withExtension: "mov", subdirectory: "Clips")
     }
 
-    /// Trims frozen Omni lead-in frames per clip so motion stays continuous without pausing.
+    /// Exact measured lead-in trim per clip (cuts frozen start frames so motion begins immediately).
     var trimStartFrames: Int {
         switch self {
         case .dipBlink:   return 1
-        case .floatA:     return 2
-        case .tiltBlink:  return 2
-        case .eyesClosed: return 3
-        case .driftDouble, .tailSwish: return 5
+        case .floatA:     return 3
+        case .tiltBlink:  return 3
+        case .eyesClosed: return 4
+        case .driftDouble: return 7
+        case .tailSwish:   return 7
         }
     }
 
-    /// Trims the ~12 nearly-static hold frames at the end of every 192-frame Omni clip.
-    var trimEndFrames: Int { 12 }
+    /// Exact measured tail trim per clip (cuts the 19–31 nearly-frozen Omni hold frames at the end).
+    var trimEndFrames: Int {
+        switch self {
+        case .floatA:      return 36
+        case .dipBlink:    return 31
+        case .driftDouble: return 23
+        case .tiltBlink:   return 24
+        case .tailSwish:   return 36
+        case .eyesClosed:  return 20
+        }
+    }
 }
 
 private struct RawBGRAFrame {

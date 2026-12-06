@@ -88,9 +88,6 @@ struct BelugaStageView: View {
                 }
             }
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                bubbles.spawnBubbleCluster(count: 2)
-            }
             .onChange(of: timeline.date) { _, newDate in
                 bubbles.tick(now: newDate.timeIntervalSinceReferenceDate)
             }

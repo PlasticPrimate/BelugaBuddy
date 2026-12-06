@@ -111,8 +111,7 @@ final class MatteScratch {
         self.outBGRA = [UInt8](repeating: 0, count: n * 4)
     }
 
-    func processFrame(srcBase: UnsafePointer<UInt8>, srcBytesPerRow: Int) -> Bool {
-        // 1. Extract crop luminance & ink barrier
+    func buildMask(srcBase: UnsafePointer<UInt8>, srcBytesPerRow: Int, lumThresh: Float, chromaThresh: Float, dilateRadius: Int) -> Int {
         for y in 0..<h {
             let srcRow = srcBase.advanced(by: (y + cropY) * srcBytesPerRow + cropX * 4)
             let rowOff = y * w
@@ -124,9 +123,8 @@ final class MatteScratch {
                 let lum = 0.299 * r + 0.587 * g + 0.114 * b
                 let idx = rowOff + x
                 luma[idx] = lum
-                // Tight dark-ink contour threshold so we don't capture pale MP4 anti-aliasing halo
                 let chroma = max(r, max(g, b)) - min(r, min(g, b))
-                inkRaw[idx] = (lum < 0.62 || chroma > 0.14) ? 1 : 0
+                inkRaw[idx] = (lum < lumThresh || chroma > chromaThresh) ? 1 : 0
                 barrier[idx] = 0
                 bg[idx] = 0
                 compId[idx] = -1
@@ -134,22 +132,22 @@ final class MatteScratch {
             }
         }
 
-        // 2. Dilate inkRaw by 1px to seal any micro dry-brush/MP4 pinholes
-        for y in 1..<(h - 1) {
+        // 8-connected dilation seals even motion-blurred 1-2px dry-brush gaps cleanly
+        for y in dilateRadius..<(h - dilateRadius) {
             let rowOff = y * w
-            for x in 1..<(w - 1) {
-                let idx = rowOff + x
-                if inkRaw[idx] == 1 {
-                    barrier[idx] = 1
-                    barrier[idx - 1] = 1
-                    barrier[idx + 1] = 1
-                    barrier[idx - w] = 1
-                    barrier[idx + w] = 1
+            for x in dilateRadius..<(w - dilateRadius) {
+                if inkRaw[rowOff + x] == 1 {
+                    for dy in -dilateRadius...dilateRadius {
+                        let dRow = (y + dy) * w
+                        for dx in -dilateRadius...dilateRadius {
+                            barrier[dRow + x + dx] = 1
+                        }
+                    }
                 }
             }
         }
 
-        // 3. BFS exterior flood-fill from borders
+        // BFS exterior flood-fill from borders
         var qHead = 0
         var qTail = 0
         @inline(__always) func pushBg(_ idx: Int) {
@@ -178,7 +176,7 @@ final class MatteScratch {
             if y + 1 < h { pushBg(idx + w) }
         }
 
-        // 4. Keep largest connected foreground component (the Beluga)
+        // Keep largest connected foreground component (the Beluga)
         var largestComp: Int32 = -1
         var largestCount = 0
         var nextComp: Int32 = 0
@@ -219,22 +217,44 @@ final class MatteScratch {
             }
         }
 
-        var touchesBorder = false
         for i in 0..<n {
             fg[i] = (compId[i] == largestComp) ? 1 : 0
         }
-        // Erode fg inward by 1px to undo the exact 1px barrier dilation — lands dead-on the dark ink contour!
-        var fgEroded = [UInt8](repeating: 0, count: n)
-        for y in 1..<(h - 1) {
-            let rowOff = y * w
-            for x in 1..<(w - 1) {
-                let idx = rowOff + x
-                if fg[idx] == 1 && fg[idx - 1] == 1 && fg[idx + 1] == 1 && fg[idx - w] == 1 && fg[idx + w] == 1 {
-                    fgEroded[idx] = 1
+
+        // Erode fg inward by exact dilateRadius (8-connected) so mask lands dead-on the crisp dark ink contour
+        for _ in 0..<dilateRadius {
+            var fgEroded = [UInt8](repeating: 0, count: n)
+            for y in 1..<(h - 1) {
+                let rowOff = y * w
+                for x in 1..<(w - 1) {
+                    let idx = rowOff + x
+                    if fg[idx] == 1 &&
+                       fg[idx - 1] == 1 && fg[idx + 1] == 1 &&
+                       fg[idx - w] == 1 && fg[idx + w] == 1 &&
+                       fg[idx - w - 1] == 1 && fg[idx - w + 1] == 1 &&
+                       fg[idx + w - 1] == 1 && fg[idx + w + 1] == 1 {
+                        fgEroded[idx] = 1
+                    }
                 }
             }
+            fg = fgEroded
         }
-        fg = fgEroded
+
+        var count = 0
+        for i in 0..<n {
+            if fg[i] == 1 { count += 1 }
+        }
+        return count
+    }
+
+    func processFrame(srcBase: UnsafePointer<UInt8>, srcBytesPerRow: Int) -> Bool {
+        // Primary crisp contour seal; automatically falls back to wider seal if motion blur ever thins an outline!
+        var fgCount = buildMask(srcBase: srcBase, srcBytesPerRow: srcBytesPerRow, lumThresh: 0.72, chromaThresh: 0.08, dilateRadius: 1)
+        if fgCount < 70_000 {
+            fgCount = buildMask(srcBase: srcBase, srcBytesPerRow: srcBytesPerRow, lumThresh: 0.84, chromaThresh: 0.05, dilateRadius: 2)
+        }
+
+        var touchesBorder = false
         for i in 0..<n {
             alpha[i] = (fg[i] == 1) ? 1.0 : 0.0
         }

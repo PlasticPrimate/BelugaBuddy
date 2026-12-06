@@ -44,6 +44,9 @@ final class BelugaAppDelegate: NSObject, NSApplicationDelegate {
         panel.contextMenuProvider = { [weak self] in
             self?.buildMenu() ?? NSMenu()
         }
+        panel.onDoubleClick = { [weak self] in
+            self?.bubbles.spawnBubbleCluster(count: 2)
+        }
 
         self.panel = panel
         rebuildRootView()
