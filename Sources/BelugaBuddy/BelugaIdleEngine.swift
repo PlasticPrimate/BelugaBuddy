@@ -1,9 +1,10 @@
 import Foundation
 import AVFoundation
+import CoreGraphics
+import CoreVideo
 import QuartzCore
-import Combine
 
-enum BelugaIdleClip: String, CaseIterable, Identifiable {
+enum BelugaIdleClip: String, CaseIterable, Identifiable, Sendable {
     case floatA       = "idle_float_a"
     case dipBlink     = "idle_dip_blink"
     case driftDouble  = "idle_drift_double"
@@ -24,10 +25,6 @@ enum BelugaIdleClip: String, CaseIterable, Identifiable {
         }
     }
 
-    var isRareQuirk: Bool {
-        self == .eyesClosed
-    }
-
     static let corePool: [BelugaIdleClip] = [
         .floatA, .dipBlink, .driftDouble, .tiltBlink, .tailSwish
     ]
@@ -38,303 +35,352 @@ enum BelugaIdleClip: String, CaseIterable, Identifiable {
         }
         return Bundle.module.url(forResource: rawValue, withExtension: "mov", subdirectory: "Clips")
     }
+
+    /// Trims frozen Omni lead-in frames per clip so motion stays continuous without pausing.
+    var trimStartFrames: Int {
+        switch self {
+        case .dipBlink:   return 1
+        case .floatA:     return 2
+        case .tiltBlink:  return 2
+        case .eyesClosed: return 3
+        case .driftDouble, .tailSwish: return 5
+        }
+    }
+
+    /// Trims the ~12 nearly-static hold frames at the end of every 192-frame Omni clip.
+    var trimEndFrames: Int { 12 }
 }
 
-/// Manages dual AVPlayer slots for truly flash-free crossfades across the 6-clip hub-and-spoke idle bank.
-///
-/// Key anti-flash guarantees:
-/// 1. Outgoing layer stays 100% opaque (opacity = 1.0, zPosition = 1) underneath for the ENTIRE crossfade;
-///    only the incoming layer on top (zPosition = 2) fades 0 -> 1 via explicit CABasicAnimation.
-///    This mathematically eliminates the 25% translucency dip of simultaneous two-way crossfades.
-/// 2. Incoming clip is preloaded into the standby slot and prerolled once `status == .readyToPlay`,
-///    never re-sought right at handoff.
-/// 3. We gate the 0 -> 1 dissolve until incoming playback has actually rendered past frame 1
-///    (`time >= 0.04s && isReadyForDisplay`) so VideoToolbox never flashes an empty surface.
-/// 4. Handoff begins 0.60s before clip end so the outgoing clip never runs dry underneath.
+private struct RawBGRAFrame {
+    let width: Int
+    let height: Int
+    let bytes: [UInt8]
+}
+
+private struct DecodedFrame: @unchecked Sendable {
+    let image: CGImage
+    let clip: BelugaIdleClip
+    let isBlending: Bool
+}
+
+/// Thread-safe background producer that decodes HEVC-with-Alpha `.mov` clips into an 18-frame
+/// ring buffer, automatically trimming frozen Omni hold frames and performing exact in-memory
+/// 4-frame linear RGBA micro-blends across clip boundaries.
+private final class FrameRingProducer: @unchecked Sendable {
+    private let decodeQueue = DispatchQueue(label: "com.belugabuddy.framedecoder", qos: .userInitiated)
+    private let lock = NSLock()
+
+    private let blendFramesCount = 4
+    private let ringTargetCount = 18
+
+    private var frameBuffer: [DecodedFrame] = []
+    private var requestedNextClip: BelugaIdleClip?
+    private var requestImmediateSwitch = false
+    private var stopRequested = false
+
+    func start() {
+        lock.lock()
+        stopRequested = false
+        lock.unlock()
+        decodeQueue.async { [weak self] in
+            self?.runLoop()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopRequested = true
+        frameBuffer.removeAll()
+        lock.unlock()
+    }
+
+    func requestImmediate(_ clip: BelugaIdleClip) {
+        lock.lock()
+        requestedNextClip = clip
+        requestImmediateSwitch = true
+        lock.unlock()
+    }
+
+    func popFrame() -> DecodedFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        return frameBuffer.isEmpty ? nil : frameBuffer.removeFirst()
+    }
+
+    private func isStopped() -> Bool {
+        lock.lock()
+        let s = stopRequested
+        lock.unlock()
+        return s
+    }
+
+    private func runLoop() {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+
+        var currentClip: BelugaIdleClip = .floatA
+        var clipsSinceRare = 1
+        var currentReader = ClipFrameReader(clip: currentClip)
+        var pendingTailFrames: [RawBGRAFrame] = []
+
+        func pickNextClip(after prev: BelugaIdleClip) -> BelugaIdleClip {
+            lock.lock()
+            let manual = requestedNextClip
+            requestedNextClip = nil
+            lock.unlock()
+            if let manual { return manual }
+
+            if prev != .eyesClosed && clipsSinceRare >= 5 {
+                if Double.random(in: 0..<1) < 0.22 {
+                    clipsSinceRare = 0
+                    return .eyesClosed
+                }
+            }
+            clipsSinceRare += 1
+            let pool = BelugaIdleClip.corePool.filter { $0 != prev }
+            return pool.randomElement() ?? .floatA
+        }
+
+        func makeCGImage(from raw: RawBGRAFrame) -> CGImage? {
+            let data = Data(raw.bytes)
+            guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+            return CGImage(
+                width: raw.width,
+                height: raw.height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: raw.width * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        }
+
+        func blendFrames(_ a: RawBGRAFrame, _ b: RawBGRAFrame, t: Float) -> RawBGRAFrame {
+            guard a.width == b.width, a.height == b.height, a.bytes.count == b.bytes.count else {
+                return t < 0.5 ? a : b
+            }
+            let count = a.bytes.count
+            var out = [UInt8](repeating: 0, count: count)
+            let wB = Int(t * 256.0)
+            let wA = 256 - wB
+            a.bytes.withUnsafeBufferPointer { ptrA in
+                b.bytes.withUnsafeBufferPointer { ptrB in
+                    out.withUnsafeMutableBufferPointer { ptrOut in
+                        for i in 0..<count {
+                            ptrOut[i] = UInt8((Int(ptrA[i]) * wA + Int(ptrB[i]) * wB) >> 8)
+                        }
+                    }
+                }
+            }
+            return RawBGRAFrame(width: a.width, height: a.height, bytes: out)
+        }
+
+        func enqueue(_ frame: DecodedFrame) {
+            while !isStopped() {
+                lock.lock()
+                let count = frameBuffer.count
+                let immediate = requestImmediateSwitch
+                if count < ringTargetCount || immediate {
+                    frameBuffer.append(frame)
+                    lock.unlock()
+                    return
+                }
+                lock.unlock()
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+
+        while !isStopped() {
+            lock.lock()
+            let wantsImmediate = requestImmediateSwitch
+            if wantsImmediate {
+                requestImmediateSwitch = false
+                if frameBuffer.count > 2 {
+                    frameBuffer.removeLast(frameBuffer.count - 2)
+                }
+            }
+            lock.unlock()
+
+            if wantsImmediate {
+                pendingTailFrames.removeAll(keepingCapacity: true)
+                for _ in 0..<3 {
+                    if let f = currentReader.nextFrame() { pendingTailFrames.append(f) }
+                }
+                currentClip = pickNextClip(after: currentClip)
+                currentReader = ClipFrameReader(clip: currentClip)
+            }
+
+            if !pendingTailFrames.isEmpty {
+                let n = pendingTailFrames.count
+                for i in 0..<n {
+                    let outRaw = pendingTailFrames[i]
+                    let inRaw = currentReader.nextFrame() ?? outRaw
+                    let t = Float(i + 1) / Float(n + 1)
+                    let blended = blendFrames(outRaw, inRaw, t: t)
+                    if let cg = makeCGImage(from: blended) {
+                        enqueue(DecodedFrame(image: cg, clip: currentClip, isBlending: true))
+                    }
+                }
+                pendingTailFrames.removeAll(keepingCapacity: true)
+                continue
+            }
+
+            if let raw = currentReader.nextFrame() {
+                if currentReader.remainingActiveFrames < blendFramesCount {
+                    pendingTailFrames.append(raw)
+                    while let tail = currentReader.nextFrame() {
+                        pendingTailFrames.append(tail)
+                    }
+                    currentClip = pickNextClip(after: currentClip)
+                    currentReader = ClipFrameReader(clip: currentClip)
+                } else {
+                    if let cg = makeCGImage(from: raw) {
+                        enqueue(DecodedFrame(image: cg, clip: currentClip, isBlending: false))
+                    }
+                }
+            } else {
+                currentClip = pickNextClip(after: currentClip)
+                currentReader = ClipFrameReader(clip: currentClip)
+            }
+        }
+    }
+}
+
+/// Presents pre-decoded frames onto ONE single CALayer at exact 24fps:
+/// - Zero freezes between clips
+/// - Zero partial-transparency flashes
+/// - Zero double-outline ghosting
 @MainActor
 final class BelugaIdleEngine: ObservableObject {
     @Published private(set) var currentClip: BelugaIdleClip = .floatA
     @Published private(set) var isCrossfading: Bool = false
 
-    let playerA = AVPlayer()
-    let playerB = AVPlayer()
-    let layerA = AVPlayerLayer()
-    let layerB = AVPlayerLayer()
+    let displayLayer = CALayer()
 
-    private let crossfadeDuration: Double = 0.35
-    private let leadTimeBeforeEnd: Double = 0.60
-
-    private var activeSlotIsA: Bool = true
-    private var currentActiveClip: BelugaIdleClip = .floatA
-    private var queuedNextClip: BelugaIdleClip = .dipBlink
-    private var clipsSinceRareQuirk: Int = 0
-
-    private var timeObserverToken: Any?
-    private weak var observedPlayer: AVPlayer?
-    private var startGateObserverToken: Any?
-    private weak var startGatePlayer: AVPlayer?
-    private var standbyStatusCancellable: AnyCancellable?
-
-    private var hasTriggeredTransitionForCurrent = false
-    private var isStarted = false
-    private var transitionGeneration: Int = 0
+    private let fps: Double = 24.0
+    private let producer = FrameRingProducer()
+    private var displayTimer: DispatchSourceTimer?
+    private var isRunning = false
 
     init() {
-        configurePlayer(playerA, layer: layerA)
-        configurePlayer(playerB, layer: layerB)
-        layerA.opacity = 1.0
-        layerA.zPosition = 1
-        layerB.opacity = 0.0
-        layerB.zPosition = 0
-    }
-
-    private func configurePlayer(_ player: AVPlayer, layer: AVPlayerLayer) {
-        player.isMuted = true
-        player.actionAtItemEnd = .pause
-        player.automaticallyWaitsToMinimizeStalling = false
-        layer.player = player
-        layer.videoGravity = .resizeAspect
-        layer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 0)
-        layer.isOpaque = false
-        layer.pixelBufferAttributes = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
-        ]
+        displayLayer.contentsGravity = .resizeAspect
+        displayLayer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 0)
+        displayLayer.isOpaque = false
     }
 
     func start() {
-        guard !isStarted else { return }
-        isStarted = true
+        guard !isRunning else { return }
+        isRunning = true
+        producer.start()
 
-        activeSlotIsA = true
-        currentActiveClip = .floatA
-        currentClip = .floatA
-        clipsSinceRareQuirk = 1
-
-        loadAndPlayImmediately(.floatA, into: playerA)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layerA.opacity = 1.0
-        layerA.zPosition = 1
-        layerB.opacity = 0.0
-        layerB.zPosition = 0
-        CATransaction.commit()
-
-        queuedNextClip = pickNextClip(after: currentActiveClip)
-        preloadStandbyClip(queuedNextClip, into: playerB)
-        attachTransitionObserver(to: playerA)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.12, repeating: 1.0 / fps, leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            self?.presentNextFrame()
+        }
+        timer.resume()
+        displayTimer = timer
     }
 
     func playClipNow(_ clip: BelugaIdleClip) {
-        guard isStarted, !isCrossfading else { return }
-        hasTriggeredTransitionForCurrent = true
-        let standbyPlayer = activeSlotIsA ? playerB : playerA
-        queuedNextClip = clip
-        preloadStandbyClip(clip, into: standbyPlayer)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-            self?.beginGatedCrossfade()
-        }
-    }
-
-    private func loadAndPlayImmediately(_ clip: BelugaIdleClip, into player: AVPlayer) {
-        guard let url = clip.url else { return }
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-        let item = AVPlayerItem(asset: asset)
-        player.replaceCurrentItem(with: item)
-        player.play()
-    }
-
-    /// Preloads the next clip into the standby player and prerolls frame 0 as soon as readyToPlay.
-    private func preloadStandbyClip(_ clip: BelugaIdleClip, into player: AVPlayer) {
-        guard let url = clip.url else { return }
-        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-        let item = AVPlayerItem(asset: asset)
-        player.pause()
-        player.replaceCurrentItem(with: item)
-
-        standbyStatusCancellable?.cancel()
-        standbyStatusCancellable = item.publisher(for: \.status)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak player] status in
-                if status == .readyToPlay {
-                    player?.preroll(atRate: 1.0) { _ in }
-                }
-            }
-    }
-
-    private func pickNextClip(after previous: BelugaIdleClip) -> BelugaIdleClip {
-        // Rare "Eyes Closed" quirk: eligible after at least 5 core clips (~40s), ~22% chance each beat after
-        if previous != .eyesClosed && clipsSinceRareQuirk >= 5 {
-            if Double.random(in: 0..<1) < 0.22 {
-                clipsSinceRareQuirk = 0
-                return .eyesClosed
-            }
-        }
-
-        clipsSinceRareQuirk += 1
-        let candidates = BelugaIdleClip.corePool.filter { $0 != previous }
-        return candidates.randomElement() ?? .floatA
-    }
-
-    private func attachTransitionObserver(to player: AVPlayer) {
-        removeTimeObserver()
-        hasTriggeredTransitionForCurrent = false
-        observedPlayer = player
-
-        let interval = CMTime(seconds: 0.04, preferredTimescale: 600)
-        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor in
-                self?.checkTransitionTrigger(currentTime: time)
-            }
-        }
-    }
-
-    private func removeTimeObserver() {
-        if let token = timeObserverToken, let player = observedPlayer {
-            player.removeTimeObserver(token)
-        }
-        timeObserverToken = nil
-        observedPlayer = nil
-    }
-
-    private func removeStartGateObserver() {
-        if let token = startGateObserverToken, let player = startGatePlayer {
-            player.removeTimeObserver(token)
-        }
-        startGateObserverToken = nil
-        startGatePlayer = nil
-    }
-
-    private func checkTransitionTrigger(currentTime: CMTime) {
-        guard !hasTriggeredTransitionForCurrent,
-              let player = observedPlayer,
-              let duration = player.currentItem?.duration,
-              duration.isNumeric,
-              duration.seconds > 1.0 else {
-            return
-        }
-
-        let remaining = duration.seconds - currentTime.seconds
-        if remaining <= leadTimeBeforeEnd {
-            hasTriggeredTransitionForCurrent = true
-            beginGatedCrossfade()
-        }
-    }
-
-    private func beginGatedCrossfade() {
-        transitionGeneration += 1
-        let gen = transitionGeneration
-
-        let incomingPlayer = activeSlotIsA ? playerB : playerA
-        let outgoingLayer  = activeSlotIsA ? layerA  : layerB
-        let incomingLayer  = activeSlotIsA ? layerB  : layerA
-
-        // Keep outgoing 100% opaque on top while incoming wakes up invisibly underneath (0.001 keeps GPU surface warm)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        outgoingLayer.zPosition = 2
-        outgoingLayer.opacity = 1.0
-        incomingLayer.zPosition = 1
-        incomingLayer.opacity = 0.001
-        CATransaction.commit()
-
-        incomingPlayer.play()
-
-        // Gate the dissolve until incoming has actually rendered live frames (time >= 0.04s & readyForDisplay)
-        removeStartGateObserver()
-        startGatePlayer = incomingPlayer
-
-        let gateInterval = CMTime(seconds: 0.016, preferredTimescale: 600)
-        startGateObserverToken = incomingPlayer.addPeriodicTimeObserver(forInterval: gateInterval, queue: .main) { [weak self] time in
-            Task { @MainActor in
-                self?.evaluateStartGate(gen: gen, incomingTime: time.seconds)
-            }
-        }
-
-        // Safety fallback so a slow frame can never stall transitions
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
-            self?.forceExecuteFadeIfPending(gen: gen)
-        }
-    }
-
-    private func evaluateStartGate(gen: Int, incomingTime: Double) {
-        guard transitionGeneration == gen, startGateObserverToken != nil else { return }
-        let incomingLayer = activeSlotIsA ? layerB : layerA
-        if incomingTime >= 0.04 && incomingLayer.isReadyForDisplay {
-            removeStartGateObserver()
-            executeTopLayerFade(gen: gen)
-        }
-    }
-
-    private func forceExecuteFadeIfPending(gen: Int) {
-        guard transitionGeneration == gen, startGateObserverToken != nil else { return }
-        removeStartGateObserver()
-        executeTopLayerFade(gen: gen)
-    }
-
-    private func executeTopLayerFade(gen: Int) {
-        let outgoingPlayer = activeSlotIsA ? playerA : playerB
-        let incomingPlayer = activeSlotIsA ? playerB : playerA
-        let outgoingLayer  = activeSlotIsA ? layerA  : layerB
-        let incomingLayer  = activeSlotIsA ? layerB  : layerA
-
-        let nextClip = queuedNextClip
-        currentActiveClip = nextClip
-        currentClip = nextClip
-        activeSlotIsA.toggle()
-        isCrossfading = true
-
-        // Place incoming (live, already rendering!) ON TOP starting at opacity 0,
-        // while outgoing stays 100% opaque (1.0) underneath!
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        outgoingLayer.zPosition = 1
-        outgoingLayer.opacity = 1.0
-        incomingLayer.zPosition = 2
-        incomingLayer.opacity = 0.0
-        CATransaction.commit()
-
-        // Explicit smooth 0 -> 1 dissolve ONLY on the top layer:
-        // combined alpha = t + 1.0 * (1 - t) = 1.0 at EVERY frame (zero flash, zero dip!)
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = Float(0.0)
-        fade.toValue = Float(1.0)
-        fade.duration = crossfadeDuration
-        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        incomingLayer.opacity = 1.0
-        incomingLayer.add(fade, forKey: "crossfadeIn")
-        CATransaction.commit()
-
-        attachTransitionObserver(to: incomingPlayer)
-
-        // Only AFTER incomingLayer is 100% opaque on top, hide & recycle outgoingPlayer underneath!
-        DispatchQueue.main.asyncAfter(deadline: .now() + crossfadeDuration + 0.08) { [weak self] in
-            guard let self, self.transitionGeneration == gen else { return }
-            self.isCrossfading = false
-
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            incomingLayer.removeAnimation(forKey: "crossfadeIn")
-            incomingLayer.zPosition = 1
-            incomingLayer.opacity = 1.0
-            outgoingLayer.zPosition = 0
-            outgoingLayer.opacity = 0.0
-            CATransaction.commit()
-
-            outgoingPlayer.pause()
-            self.queuedNextClip = self.pickNextClip(after: self.currentActiveClip)
-            self.preloadStandbyClip(self.queuedNextClip, into: outgoingPlayer)
-        }
+        producer.requestImmediate(clip)
     }
 
     func stop() {
-        removeTimeObserver()
-        removeStartGateObserver()
-        standbyStatusCancellable?.cancel()
-        playerA.pause()
-        playerB.pause()
-        isStarted = false
+        isRunning = false
+        displayTimer?.cancel()
+        displayTimer = nil
+        producer.stop()
+    }
+
+    private func presentNextFrame() {
+        guard let frame = producer.popFrame() else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.contents = frame.image
+        CATransaction.commit()
+
+        if currentClip != frame.clip {
+            currentClip = frame.clip
+        }
+        if isCrossfading != frame.isBlending {
+            isCrossfading = frame.isBlending
+        }
+    }
+}
+
+/// Streams active frames of a single HEVC-with-Alpha `.mov`, trimming frozen start/end hold frames.
+private final class ClipFrameReader {
+    private var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private let maxActiveFrames: Int
+    private var activeFramesEmitted = 0
+
+    var remainingActiveFrames: Int {
+        max(0, maxActiveFrames - activeFramesEmitted)
+    }
+
+    init(clip: BelugaIdleClip) {
+        let totalApprox = 192
+        self.maxActiveFrames = max(24, totalApprox - clip.trimStartFrames - clip.trimEndFrames)
+
+        guard let url = clip.url else { return }
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .video).first,
+              let r = try? AVAssetReader(asset: asset) else { return }
+
+        let settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ]
+        let out = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        out.alwaysCopiesSampleData = false
+        r.add(out)
+        guard r.startReading() else { return }
+
+        self.reader = r
+        self.output = out
+
+        for _ in 0..<clip.trimStartFrames {
+            _ = out.copyNextSampleBuffer()
+        }
+    }
+
+    func nextFrame() -> RawBGRAFrame? {
+        guard activeFramesEmitted < maxActiveFrames,
+              let out = output,
+              let sample = out.copyNextSampleBuffer(),
+              let buf = CMSampleBufferGetImageBuffer(sample) else {
+            reader?.cancelReading()
+            reader = nil
+            output = nil
+            return nil
+        }
+
+        activeFramesEmitted += 1
+        CVPixelBufferLockBaseAddress(buf, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
+
+        let w = CVPixelBufferGetWidth(buf)
+        let h = CVPixelBufferGetHeight(buf)
+        let bpr = CVPixelBufferGetBytesPerRow(buf)
+        guard let base = CVPixelBufferGetBaseAddress(buf) else { return nil }
+
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        bytes.withUnsafeMutableBytes { dstRaw in
+            let dst = dstRaw.baseAddress!
+            if bpr == w * 4 {
+                memcpy(dst, base, w * h * 4)
+            } else {
+                for y in 0..<h {
+                    memcpy(dst.advanced(by: y * w * 4), base.advanced(by: y * bpr), w * 4)
+                }
+            }
+        }
+        return RawBGRAFrame(width: w, height: h, bytes: bytes)
     }
 }

@@ -1,33 +1,29 @@
 import SwiftUI
 import AppKit
-import AVFoundation
 
-struct DualPlayerLayerView: NSViewRepresentable {
-    let engine: BelugaIdleEngine
+struct SingleLayerFrameView: NSViewRepresentable {
+    let displayLayer: CALayer
 
-    func makeNSView(context: Context) -> DualPlayerHostNSView {
-        DualPlayerHostNSView(layerA: engine.layerA, layerB: engine.layerB)
+    func makeNSView(context: Context) -> SingleLayerHostNSView {
+        SingleLayerHostNSView(displayLayer: displayLayer)
     }
 
-    func updateNSView(_ nsView: DualPlayerHostNSView, context: Context) {
-        nsView.layoutPlayerLayers()
+    func updateNSView(_ nsView: SingleLayerHostNSView, context: Context) {
+        nsView.layoutDisplayLayer()
     }
 }
 
-final class DualPlayerHostNSView: NSView {
-    private let layerA: AVPlayerLayer
-    private let layerB: AVPlayerLayer
+final class SingleLayerHostNSView: NSView {
+    private let displayLayer: CALayer
 
-    init(layerA: AVPlayerLayer, layerB: AVPlayerLayer) {
-        self.layerA = layerA
-        self.layerB = layerB
+    init(displayLayer: CALayer) {
+        self.displayLayer = displayLayer
         super.init(frame: .zero)
 
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.isOpaque = false
-        layer?.addSublayer(layerA)
-        layer?.addSublayer(layerB)
+        layer?.addSublayer(displayLayer)
     }
 
     required init?(coder: NSCoder) {
@@ -36,14 +32,13 @@ final class DualPlayerHostNSView: NSView {
 
     override func layout() {
         super.layout()
-        layoutPlayerLayers()
+        layoutDisplayLayer()
     }
 
-    func layoutPlayerLayers() {
+    func layoutDisplayLayer() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layerA.frame = bounds
-        layerB.frame = bounds
+        displayLayer.frame = bounds
         CATransaction.commit()
     }
 }
@@ -58,17 +53,16 @@ struct BelugaStageView: View {
             let t = timeline.date.timeIntervalSinceReferenceDate
 
             // Out-of-phase macro buoyancy swell (irrational period ratios: 11.3s, 17.1s, 19.7s)
-            // Bridges the 8s clip hand-offs seamlessly so no two hovers ever look identical!
             let bobY = sin(t * (2.0 * .pi / 11.3)) * 3.5
             let swayX = cos(t * (2.0 * .pi / 17.1)) * 2.0
             let tiltDeg = sin(t * (2.0 * .pi / 19.7) + 0.9) * 0.85
 
             ZStack(alignment: .bottom) {
-                // Extra top headroom so bubbles float cleanly above the Beluga without clipping
-                DualPlayerLayerView(engine: engine)
-                    .padding(.top, 52)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 12)
+                // Balanced compact framing (minimal top headroom so Beluga drags cleanly up to the menu bar)
+                SingleLayerFrameView(displayLayer: engine.displayLayer)
+                    .padding(.top, 24)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
                     .offset(x: swayX, y: bobY)
                     .rotationEffect(.degrees(tiltDeg))
 
@@ -89,7 +83,7 @@ struct BelugaStageView: View {
                         Capsule()
                             .fill(Color(red: 0.10, green: 0.16, blue: 0.24).opacity(0.76))
                     )
-                    .padding(.bottom, 6)
+                    .padding(.bottom, 4)
                     .transition(.opacity)
                 }
             }

@@ -37,12 +37,12 @@ final class BubbleController: ObservableObject {
                 duration: Double.random(in: 3.4...4.8),
                 // Spawn gently near the left-facing beluga's snout / melon area
                 startXFraction: CGFloat.random(in: 0.21...0.28),
-                startYFraction: CGFloat.random(in: 0.43...0.49),
+                startYFraction: CGFloat.random(in: 0.38...0.44),
                 diameter: CGFloat.random(in: 6.5...13.0),
                 driftAmplitude: CGFloat.random(in: 4.0...9.0),
                 driftFrequency: Double.random(in: 1.6...2.5),
                 driftPhase: Double.random(in: 0...(2 * .pi)),
-                riseDistanceFraction: CGFloat.random(in: 0.30...0.42)
+                riseDistanceFraction: CGFloat.random(in: 0.28...0.36)
             )
             bubbles.append(bubble)
         }
